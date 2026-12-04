@@ -1,0 +1,249 @@
+#!/bin/bash
+set -u
+
+usage() {
+  cat <<'HELP'
+Usage: ask-models [--from CALLER] [--to TARGETS] [--file FILE] [--out DIR] [--timeout SECONDS]
+Targets: codex, claude, agy. Separate names with commas or use all (the default).
+Aliases: codex-cli, claude-code or cc, antigravity or gemini.
+The caller is skipped. Omit --file to read the question from standard input.
+Answers and logs go under ~/.cache/ask-models or in the new or empty directory given to --out.
+The timeout is a positive whole number of seconds (default 600 or ASK_MODELS_TIMEOUT).
+Model overrides: ASK_CODEX_MODEL, ASK_CLAUDE_MODEL, ASK_CLAUDE_EFFORT, ASK_AGY_MODEL.
+Set ASK_AGY_BIN to use an Antigravity executable outside PATH.
+HELP
+}
+
+bad_argument() {
+  printf 'ask-models: %s\n' "$1" >&2
+  exit 2
+}
+
+TO="all"; FROM=""; FILE=""; OUT=""; TIMEOUT="${ASK_MODELS_TIMEOUT:-600}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --to|--from|--file|--out|--timeout)
+      case "${2-}" in
+        ''|-h|--help|--to|--from|--file|--out|--timeout) bad_argument "$1 requires a value" ;;
+      esac ;;
+    *) printf 'ask-models: unknown option %s\n' "$1" >&2; usage >&2; exit 2 ;;
+  esac
+  case "$1" in
+    --to) TO="$2" ;;
+    --from) FROM="$2" ;;
+    --file) FILE="$2" ;;
+    --out) OUT="$2" ;;
+    --timeout) TIMEOUT="$2" ;;
+  esac
+  shift 2
+done
+
+# A consultant must never start its own consultation (A asks B asks A ...).
+if [ -n "${ASK_MODELS_ACTIVE:-}" ]; then
+  echo "ask-models: this process is itself being consulted; nesting is refused." >&2
+  exit 3
+fi
+export ASK_MODELS_ACTIVE=1
+
+if ! [[ $TIMEOUT =~ ^[0-9]+$ ]] || ! [ "$TIMEOUT" -gt 0 ] 2>/dev/null; then
+  bad_argument "timeout must be a positive whole number of seconds"
+fi
+# Pass decimal seconds even when the argument has leading zeros.
+TIMEOUT=$((10#$TIMEOUT))
+
+norm() {
+  case "$1" in
+    codex|codex-cli) echo codex ;;
+    claude|claude-code|cc) echo claude ;;
+    agy|antigravity|gemini) echo agy ;;
+    *) return 1 ;;
+  esac
+}
+
+FROM_N=""
+if [ -n "$FROM" ]; then
+  FROM_N="$(norm "$FROM")" || bad_argument "unknown caller $FROM"
+fi
+[ "$TO" = "all" ] && TO="codex,claude,agy"
+empty_member='(^|,)[[:space:]]*(,|$)'
+[[ $TO =~ $empty_member ]] && bad_argument "empty target in list"
+# Keep whitespace-separated names working without expanding shell patterns.
+set -f
+TARGETS=""
+for t in ${TO//,/ }; do
+  n="$(norm "$t")" || bad_argument "unknown target $t"
+  [ "$n" = "$FROM_N" ] && continue
+  case " $TARGETS " in *" $n "*) ;; *) TARGETS="$TARGETS $n" ;; esac
+done
+set +f
+[ -z "$TARGETS" ] && bad_argument "nobody left to ask"
+
+# A run can contain private questions and replies.
+umask 077
+empty_directory() (
+  [ -r "$1" ] && [ -x "$1" ] || return 1
+  shopt -s dotglob nullglob
+  set -- "$1"/*
+  [ "$#" -eq 0 ]
+)
+
+if [ -z "$OUT" ]; then
+  [ -n "${HOME:-}" ] || { echo "ask-models: set HOME or supply --out" >&2; exit 1; }
+  cache="$HOME/.cache/ask-models"
+  mkdir -p -- "$cache" || exit 1
+  OUT="$(mktemp -d "$cache/run.XXXXXXXX")" || exit 1
+else
+  mkdir -p -- "$OUT" || exit 1
+  empty_directory "$OUT" || { echo "ask-models: output directory must be empty" >&2; exit 1; }
+fi
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+# If two runs share an empty directory, only the one that creates ws can write.
+mkdir "$OUT/ws" || exit 1
+
+if [ -z "$FILE" ] || [ "$FILE" = "-" ]; then
+  cat > "$OUT/question.txt" || exit 1
+else
+  cat < "$FILE" > "$OUT/question.txt" || exit 1
+fi
+
+# An argument to a program cannot contain a NUL byte. Reject it for all targets.
+if LC_ALL=C IFS= read -r -d '' question < "$OUT/question.txt"; then
+  bad_argument "question contains a NUL byte"
+fi
+[[ $question = *[![:space:]]* ]] || bad_argument "empty prompt (use --file or stdin)"
+prompt='You are being consulted for an independent opinion by another AI assistant working for the same user.
+Answer the question directly and say when you are unsure.
+Do not edit or create files, run commands that change anything, send messages, or consult other AI tools.
+
+Question
+'
+prompt+="$question"
+printf '%s' "$prompt" > "$OUT/prompt.txt" || {
+  echo "ask-models: could not write the consultation prompt" >&2
+  exit 1
+}
+
+# Look up executables before changing directory so relative paths still work.
+run_tool() {
+  local name="$1" executable
+  shift
+  case "$name" in
+    */*) executable="$name" ;;
+    *) executable="$(type -P -- "$name")" || {
+         printf 'ask-models: command not found: %s\n' "$name" >&2
+         return 127
+       } ;;
+  esac
+  case "$executable" in /*) ;; *) executable="$PWD/$executable" ;; esac
+  cd -- "$OUT/ws" || return 1
+  exec "$executable" "$@"
+}
+
+run_codex() {
+  set -- exec -s read-only --skip-git-repo-check --ephemeral
+  if [ -n "${ASK_CODEX_MODEL:-}" ]; then set -- "$@" -m "$ASK_CODEX_MODEL"; fi
+  run_tool codex "$@" -o "$OUT/codex.md" - < "$OUT/prompt.txt" > "$OUT/codex.log" 2>&1
+}
+run_claude() {
+  set -- -p --no-session-persistence --tools ""
+  if [ -n "${ASK_CLAUDE_MODEL:-}" ]; then set -- "$@" --model "$ASK_CLAUDE_MODEL"; fi
+  if [ -n "${ASK_CLAUDE_EFFORT:-}" ]; then set -- "$@" --effort "$ASK_CLAUDE_EFFORT"; fi
+  run_tool claude "$@" < "$OUT/prompt.txt" > "$OUT/claude.md" 2> "$OUT/claude.log"
+}
+run_agy() {
+  local agy="${ASK_AGY_BIN:-agy}"
+  if [ -z "${ASK_AGY_BIN:-}" ] && ! type -P agy > /dev/null; then
+    agy=/Applications/Gemini.app/Contents/Helpers/agy
+  fi
+  set -- --sandbox --print-timeout "${TIMEOUT}s"
+  if [ -n "${ASK_AGY_MODEL:-}" ]; then set -- "$@" --model "$ASK_AGY_MODEL"; fi
+  run_tool "$agy" "$@" -p "$prompt" > "$OUT/agy.md" 2> "$OUT/agy.log" < /dev/null
+}
+
+PIDS=""
+stop_status=0
+trap 'stop_status=129' HUP
+trap 'stop_status=130' INT
+trap 'stop_status=143' TERM
+
+# Job control gives each background helper a process group. Inside it, turn
+# job control off so the CLI and its ordinary children stay in that group.
+set -m
+for t in $TARGETS; do
+  ( set +m; "run_$t" ) &
+  PIDS="$PIDS $t:$!"
+done
+set +m
+
+sleep "$TIMEOUT" & timer=$!
+while [ -n "$PIDS" ]; do
+  running=""
+  for tp in $PIDS; do
+    t="${tp%%:*}"; p="${tp##*:}"
+    if kill -0 "$p" 2>/dev/null; then
+      running="$running $tp"
+    else
+      wait "$p" 2>/dev/null
+      echo "$?" > "$OUT/$t.rc" || stop_status=1
+      # A helper can exit on its own deadline while descendants still run.
+      kill -KILL -- "-$p" 2>/dev/null
+    fi
+  done
+  PIDS="$running"
+  [ -n "$PIDS" ] || break
+  if [ "$stop_status" -ne 0 ] || ! kill -0 "$timer" 2>/dev/null; then
+    if [ "$stop_status" -eq 0 ]; then
+      if ! wait "$timer"; then
+        echo "ask-models: system timer failed for timeout $TIMEOUT" >&2
+        stop_status=2
+      fi
+      timer=""
+    fi
+    for tp in $PIDS; do kill -TERM -- "-${tp##*:}" 2>/dev/null; done
+    sleep 0.2
+    for tp in $PIDS; do
+      t="${tp%%:*}"; p="${tp##*:}"
+      kill -KILL -- "-$p" 2>/dev/null
+      wait "$p" 2>/dev/null
+      if [ "$stop_status" -eq 0 ]; then
+        echo "timed out after ${TIMEOUT}s" >> "$OUT/$t.log" || stop_status=1
+        echo 124 > "$OUT/$t.rc" || stop_status=1
+      fi
+    done
+    break
+  fi
+  sleep 0.1
+done
+if [ -n "$timer" ]; then
+  { kill "$timer"; wait "$timer"; } 2>/dev/null
+fi
+trap - HUP INT TERM
+[ "$stop_status" -eq 0 ] || exit "$stop_status"
+
+label() {
+  case "$1" in
+    codex) printf 'Codex CLI (%s)' "${ASK_CODEX_MODEL:-CLI default}" ;;
+    claude) printf 'Claude Code (%s%s)' "${ASK_CLAUDE_MODEL:-CLI default}" "${ASK_CLAUDE_EFFORT:+, effort $ASK_CLAUDE_EFFORT}" ;;
+    agy) printf 'Antigravity CLI (%s)' "${ASK_AGY_MODEL:-CLI default}" ;;
+  esac
+}
+
+OK=0
+for t in $TARGETS; do
+  printf '===== %s =====\n' "$(label "$t")"
+  IFS= read -r rc < "$OUT/$t.rc" || exit 1
+  if [ "$rc" = 0 ] && LC_ALL=C grep -aq '[^[:space:]]' "$OUT/$t.md" 2>/dev/null; then
+    cat "$OUT/$t.md" || exit 1
+    printf '\n'
+    OK=$((OK + 1))
+  elif [ "$rc" != 0 ] && [ "$rc" != 124 ] && LC_ALL=C grep -aiqE '^(error:[[:space:]]*)?(not (logged|signed) in|authentication required|please (log|sign) in)' "$OUT/$t.log" "$OUT/$t.md" 2>/dev/null; then
+    echo "NO ANSWER: this tool reported a sign-in problem."
+  else
+    echo "NO ANSWER. Last lines of its output:"
+    { tail -n 3 "$OUT/$t.md"; tail -n 5 "$OUT/$t.log"; } 2>/dev/null | LC_ALL=C cut -c1-300
+  fi
+  printf '\n'
+done
+printf '(answers and logs saved in %s)\n' "$OUT" || exit 1
+[ "$OK" -gt 0 ]
