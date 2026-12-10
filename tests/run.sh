@@ -6,6 +6,9 @@ set -eu
 HERE="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 ASK="$HERE/../bin/ask-models"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ask-models-test.XXXXXXXX")"
+# macOS keeps its temp folder behind a symlink. Use the real path, because
+# ask-models resolves a relative --out directory to its real location.
+TMP="$(CDPATH= cd -- "$TMP" && pwd -P)"
 trap 'find "$TMP" -depth -delete' EXIT
 STUBS="$TMP/stubs"
 mkdir -p "$STUBS" "$TMP/home"
