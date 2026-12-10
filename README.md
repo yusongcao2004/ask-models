@@ -1,5 +1,7 @@
 # ask-models
 
+English · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md)
+
 I use this Bash script to send the same question to Codex CLI, Claude Code or Antigravity in parallel. It prints each reply and keeps a copy of the question, replies and logs on disk.
 
 ## Try it offline
